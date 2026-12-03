@@ -1,11 +1,12 @@
 import data from './data.js';
-import { activeOrders, canUnlock, requestProgress, artEligible, artworkId, episodeTitle, episodes, finished, fresh, generators, items, match, nextPurchase, policy, primaryToolOperation, contentResetStatus, profileVersion, purchaseEnergyReason, saleValue, servingIndices, toolCanLoad, toolStatus, toolTransitions, transition, tutorialHint, upgradeKitchen } from './engine.js';
+import { activeOrders, canUnlock, requestProgress, artEligible, artworkId, episodeTitle, episodes, finished, fresh, generators, items, match, nextPurchase, policy, primaryToolOperation, contentResetStatus, profileVersion, purchaseEnergyReason, saleValue, servingIndices, toolCanLoad, toolStatus, toolTransitions, transition, tutorialHint, upgradeKitchen, toolEnergyCost, spawnEnergyCost, surplusIndices } from './engine.js';
 import { lowEnergyOptions } from './low-energy.js';
 import { makeAudio } from './audio.js';
 import { openKitchenStore } from './storage.js';
 import { migrateLegacy, readLegacyKitchen } from './migration.js';
 
 const errors = {
+  ENERGY_TWO: '에너지가 2 필요해요.',
   ENERGY_ZERO_ONLY: '이 충전은 에너지가 0일 때 이용할 수 있어요.',
   ENERGY_PACK: '충전 팩을 선택해 주세요.',
   RESERVE_UNAVAILABLE: '꺼낼 보관 에너지나 빈자리가 없어요.',
@@ -103,6 +104,16 @@ export async function boot({ root = document.querySelector('#app'), store, clock
 
   function orderCard(order) {
     const ready = Boolean(servingIndices(state, order));
+    if (order.kind === 'collector') {
+      const count = Math.min(order.quantity, surplusIndices(state).length);
+      return `<article class="order collector-order" aria-label="${esc(order.title)}">
+        <div class="order-meta"><strong>수거인 순덕</strong><span>5 코인</span></div>
+        <div class="order-content"><img class="collector-portrait" src="./assets/collector.svg" alt="">
+        <span title="${esc(order.dialogue)}">공동주방 수거<br>남는 재료 ${count}/${order.quantity}</span></div>
+        <button data-order="${order.id}" ${ready ? '' : 'disabled'}>재료 건네기</button>
+        ${ready ? '' : '<button type="button" class="order-help" data-order-help="주문에 필요한 수량을 빼고 남은 재료만 가져가요.">남는 재료 필요</button>'}
+      </article>`;
+    }
     const stock = new Map();
     for (const item of state.board) {
       if (item) stock.set(item.itemId, (stock.get(item.itemId) ?? 0) + 1);
@@ -140,8 +151,8 @@ export async function boot({ root = document.querySelector('#app'), store, clock
     const artwork = data.assets[id + '_' + status] ? id + '_' + status : id;
     const next = primaryToolOperation(state, id);
     const detail = id === 'TL001' ? '빚은 만두 굽기 · 에너지 1' :
-      next ? (operationNames[next] ?? '건지기') + (next === 'COLLECT_TOOL' ? ' · 무료' : ' · 에너지 1') :
-      load.length ? load.join(' · ') + ' 넣기 · 에너지 1' : '튀김옷 입은 재료 선택 · 에너지 1';
+      next ? (operationNames[next] ?? '건지기') + (next === 'COLLECT_TOOL' ? ' · 무료' : ' · 에너지 ' + toolEnergyCost(id)) :
+      load.length ? load.join(' · ') + ' 넣기 · 에너지 ' + toolEnergyCost(id) : '튀김옷 입은 재료 선택 · 에너지 1';
     return `<div class="tool-group"><button class="tool" data-tool="${id}" data-status="${status}" data-loaded="${collect || id === 'TL002' && status === 'LOADED'}" data-tool-target="${target}">
       ${image(artwork)}<span><strong>${esc(label(id))}</strong><small>${esc(detail)}</small></span></button>
       ${actions.some(step => step.action === 'UNLOAD_TOOL') ? `<div class="tool-actions">${actions.filter(step => step.action === 'UNLOAD_TOOL').map(step => `<button class="quiet" data-cook-tool="${id}" data-operation="${step.action}">${operationNames[step.action]}</button>`).join('')}</div>` : ''}</div>`;
@@ -196,7 +207,9 @@ export async function boot({ root = document.querySelector('#app'), store, clock
         message || tutorialHint(state) || '음식 그림을 누르면 이름이 표시됩니다.')}</p>
         ${low ? `<button class="quiet" data-view="low">재고·보상</button>` : ''}
       </div>
-      <div class="supply-row">${generatorRail(groups, purchase + quickTools)}<button class="quiet" data-view="tools" aria-label="모든 조리 도구">도구</button></div>
+      <div class="supply-row">${generatorRail(groups, purchase + quickTools)}<button class="quiet" data-view="tools" aria-label="모든 조리 도구">도구</button><button class="quiet trash-button" data-action="discard"
+        aria-label="선택한 재료 버리기 · 에너지 1" title="재료 버리기 · 에너지 1" ${active ? '' : 'disabled'}>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 9v8m4-8v8"/></svg></button></div>
     </section>`;
   }
 
@@ -434,20 +447,23 @@ export async function boot({ root = document.querySelector('#app'), store, clock
       if (action.type !== 'tick') {
         infoKind = served ? 'receipt' : '';
         selected = null;
-        message = ({ order: '납품 완료' + (served ? ' · +' + served.reward + '코인' : ''), unlock: episodeTitle[state.purchased.at(-1)] + ' 주문이 열렸어요.',
-          sell: '판매 완료 · 에너지 −1 · 되돌리기 가능', undo: '판매를 되돌렸어요.',
+        message = ({ order: (served?.kind === 'collector' ? '재료 수거 완료' : '납품 완료') + (served ? ' · +' + served.reward + '코인' : ''), unlock: episodeTitle[state.purchased.at(-1)] + ' 주문이 열렸어요.',
+          discard: '재료를 버렸어요 · 에너지 −1', sell: '판매 완료 · 에너지 −1 · 되돌리기 가능', undo: '판매를 되돌렸어요.',
           import: '이전 진행을 가져왔어요.', art: '작품을 소장했어요.', energy: '에너지를 충전했어요.', 'reserve-energy': '보관 에너지를 꺼냈어요.', 'free-energy': '무료 에너지 5개를 받았어요.' })[action.type] ?? '';
       }
-      if (action.type === 'spawn') message = name(state.board.find((item, i) => item && item.instanceId !== before.board[i]?.instanceId).itemId) + ' 생성';
+      if (action.type === 'spawn') {
+        const { itemId } = state.board.find((item, i) => item && item.instanceId !== before.board[i]?.instanceId);
+        message = name(itemId) + ' 생성 · 에너지 −' + spawnEnergyCost(itemId);
+      }
       if (draft.cue === 'merge') message = name(state.board[action.to].itemId) + ' 합성 완료';
       if (action.type === 'tool') {
         const next = primaryToolOperation(state, action.toolId);
         message = draft.cue === 'pan' || draft.cue === 'collect' ? '조리 완료 · 에너지 −1' :
-          '재료 투입 · 에너지 −1' + (next ? ' · 도구 한 번 더' : ' · 다음 재료를 넣으세요.');
+          '재료 투입 · 에너지 −' + toolEnergyCost(action.toolId) + (next ? ' · 도구 한 번 더' : ' · 다음 재료를 넣으세요.');
       }
       if (action.type === 'collect' || action.operation === 'COLLECT_TOOL') message = '회수 완료 · 조리품이 빈칸에 생겼어요.';
       else if (action.operation === 'UNLOAD_TOOL') message = '재료를 빈칸으로 돌려놓았어요.';
-      else if (action.type === 'cook') message = (operationNames[action.operation] ?? '조리') + ' 완료 · 에너지 −1' +
+      else if (action.type === 'cook') message = (operationNames[action.operation] ?? '조리') + ' 완료 · 에너지 −' + toolEnergyCost(action.toolId) +
         (primaryToolOperation(state, action.toolId) === 'COLLECT_TOOL' ? ' · 회수 대기: 빈칸을 비우세요.' : ' · 조리품을 담았어요.');
       if (draft.energyReward) {
         const sources = [];
@@ -552,9 +568,9 @@ export async function boot({ root = document.querySelector('#app'), store, clock
           link.remove();
           win.setTimeout(() => win.URL.revokeObjectURL(url), 60000);
         }).catch(() => { message = errors.BAD_LEGACY_SAVE; render(); });
-      } else if (d.action === 'sell') {
+      } else if (['sell','discard'].includes(d.action)) {
         const item = state.board[selected];
-        if (item) void act({ type: 'sell', at: selected, instanceId: item.instanceId });
+        if (item) void act({ type: d.action, at: selected, instanceId: item.instanceId });
       } else void act({ type: d.action, episodeId: d.episode, amount: Number(d.amount) });
     } else if (d.artBuy) void act({ type: 'art', id: d.artBuy });
     else if (d.setting) void act({ type: 'settings', key: d.setting });
@@ -604,6 +620,21 @@ export async function boot({ root = document.querySelector('#app'), store, clock
       if (Math.hypot(pointer.x - event.clientX, pointer.y - event.clientY) < 14) return;
       pointer.moved = true;
       drawDragTargets(pointer.source);
+      const source = root.querySelector(`[data-cell="${pointer.source}"]`);
+      const sprite = source?.querySelector('img');
+      if (sprite) {
+        const { width, height } = sprite.getBoundingClientRect();
+        pointer.preview = sprite.cloneNode(false);
+        pointer.preview.className = 'drag-preview';
+        pointer.preview.setAttribute('aria-hidden', 'true');
+        Object.assign(pointer.preview.style, { width: width + 'px', height: height + 'px' });
+        source.dataset.dragSource = 'true';
+        doc.body.append(pointer.preview);
+      }
+    }
+    if (pointer.preview) {
+      pointer.preview.style.left = event.clientX + 'px';
+      pointer.preview.style.top = event.clientY + 'px';
     }
     const hit = doc.elementFromPoint(event.clientX, event.clientY)?.closest('[data-cell], [data-tool]');
     const source = state.board[pointer.source];
@@ -622,12 +653,15 @@ export async function boot({ root = document.querySelector('#app'), store, clock
   win.addEventListener('pointercancel', event => {
     if (!pointer || event.pointerId !== pointer.id) return;
     const moved = pointer.moved;
+    pointer.preview?.remove();
     pointer = null;
     if (moved) render();
   }, listen);
   win.addEventListener('pointerup', event => {
     if (!pointer || event.pointerId !== pointer.id) return;
     const start = pointer;
+    start.preview?.remove();
+    root.querySelector('[data-drag-source]')?.removeAttribute('data-drag-source');
     if (start.target) delete start.target.dataset.dropTarget;
     pointer = null;
     if (!start.moved && Math.hypot(start.x - event.clientX, start.y - event.clientY) < 14) return;
@@ -645,5 +679,5 @@ export async function boot({ root = document.querySelector('#app'), store, clock
     updateCountdown();
     if (!pointer && state.nextCharge !== null && clock() >= state.nextCharge) void act({ type: 'tick' });
   }, 500);
-  return { stop() { clearInterval(timer); for (const id of feedbackTimers) win.clearTimeout(id); feedbackTimers.clear(); input.abort(); } };
+  return { stop() { pointer?.preview?.remove(); clearInterval(timer); for (const id of feedbackTimers) win.clearTimeout(id); feedbackTimers.clear(); input.abort(); } };
 }

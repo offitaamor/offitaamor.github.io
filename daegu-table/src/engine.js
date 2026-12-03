@@ -31,7 +31,7 @@ export function fresh(now) {
     energy: policy.energyMax, nextCharge: null, lastObservedAt: now, coins: 0,
     ...updateDefaults(), purchased: ['EP01'], completed: [], discovered: [], owned: [],
     counts: perEpisode(0), pity: {}, doubleDone: false,
-    recent: null, older: null, flex: null, olderCursor: 0, flexCursor: 0,
+    recent: null, older: null, flex: null, collector: null, olderCursor: 0, flexCursor: 0,
     tutorial: perEpisode(0), cooking: initialTools(), recovery: [], migrationReceipt: null,
     settings: { musicEnabled: true, sfxEnabled: true, reducedMotion: false }
   };
@@ -113,7 +113,7 @@ export function resetEnergyClock(state, now) {
 }
 export const artEligible = (state, episode) => finished(state, episode) && state.counts[episode] >= policy.artRequiredOrders;
 
-export function activeOrders(state) {
+function regularOrders(state) {
   const episode = lastEpisode(state);
   const order = nextBasic(state, episode);
   const learning = order ? {
@@ -128,6 +128,37 @@ export function activeOrders(state) {
     episodeIds: [challengeEpisode], reward: challenge.coins, requirements: Object.entries(challenge.items).map(([itemId, quantity]) => ({ itemId, quantity }))
   });
   return [progress, state.older, state.recent, state.flex].filter(Boolean);
+}
+
+export function activeOrders(state) {
+  return [...regularOrders(state), ...(state.collector ? [state.collector] : [])];
+}
+
+// Keep enough copies to fill every visible food order before collecting extras.
+export function surplusIndices(state) {
+  const reserved = new Map();
+  for (const order of regularOrders(state)) {
+    for (const { itemId, quantity } of order.requirements)
+      reserved.set(itemId, (reserved.get(itemId) ?? 0) + quantity);
+  }
+  return state.board.flatMap((item, index) => {
+    if (!item) return [];
+    const count = reserved.get(item.itemId) ?? 0;
+    if (!count) return [index];
+    reserved.set(item.itemId, count - 1);
+    return [];
+  });
+}
+
+function maybeInviteCollector(state, random) {
+  if (state.collector) return;
+  const maximum = Math.min(5, surplusIndices(state).length);
+  if (maximum < 3 || random() >= .03) return;
+  state.collector = {
+    id: 'R' + state.nextOrder++, kind: 'collector', slot: 'collector', title: '골목 수거인 순덕',
+    dialogue: '남는 재료는 내가 가져갈게요. 골목 공동주방에서 쓸 거예요.',
+    episodeIds: [], requirements: [], quantity: 3 + Math.floor(random() * (maximum - 2)), reward: 5
+  };
 }
 
 const signature = requirements => requirements.map(need => need.itemId + ':' + need.quantity).sort().join(',');
@@ -187,6 +218,10 @@ export function issueOrders(state) {
 }
 
 export function servingIndices(state, order) {
+  if (order.kind === 'collector') {
+    const surplus = surplusIndices(state);
+    return surplus.length >= order.quantity ? new Set(surplus.slice(0, order.quantity)) : null;
+  }
   const slots = new Set();
   for (const { itemId, quantity } of order.requirements) {
     const available = [];
@@ -246,9 +281,12 @@ function charge(state, now) {
   state.nextCharge = state.energy === policy.energyMax ? null : state.nextCharge + minutes * policy.rechargeMs;
 }
 
-function spendEnergy(state) {
-  if (!state.energy) reject('ENERGY_EMPTY');
-  state.energy--;
+export const toolEnergyCost = id => ['TL003', 'TL004'].includes(id) ? 2 : 1;
+export const spawnEnergyCost = id => ['MK001', 'MT001'].includes(id) ? 2 : 1;
+
+function spendEnergy(state, cost = 1) {
+  if (state.energy < cost) reject(cost === 2 ? 'ENERGY_TWO' : 'ENERGY_EMPTY');
+  state.energy -= cost;
   if (state.nextCharge === null && state.energy < policy.energyMax) resetEnergyClock(state, state.lastObservedAt);
 }
 
@@ -277,8 +315,7 @@ function generate(state, id, random) {
     itemId = generator.outputs.find(output => (ticket -= output.weight) < 0).itemId;
   }
   if (target) state.pity[target] = itemId === target ? 0 : (state.pity[target] ?? 0) + 1;
-  if (state.energy === policy.energyMax) state.nextCharge = state.lastObservedAt + policy.rechargeMs;
-  state.energy--;
+  spendEnergy(state, spawnEnergyCost(itemId));
   state.board[index] = createItem(state, itemId);
 }
 
@@ -363,13 +400,17 @@ function advanceTool(state, id, requested) {
   return data.toolSounds[id]?.[requested] ?? 'move';
 }
 
-function submit(state, id) {
+function submit(state, id, random) {
   const order = activeOrders(state).find(entry => entry.id === id);
   if (!order) reject('ORDER_GONE');
   const indices = servingIndices(state, order);
   if (!indices) reject('REQUIREMENTS_MISSING');
   for (const index of indices) state.board[index] = null;
   state.coins += order.reward;
+  if (order.kind === 'collector') {
+    state.collector = null;
+    return;
+  }
   for (const episode of new Set(order.episodeIds)) state.counts[episode]++;
   if (!['basic', 'challenge'].includes(order.kind)) {
     for (const episodeId of order.episodeIds) {
@@ -389,6 +430,7 @@ function submit(state, id) {
   }
   if (state.doubleDone && finished(state, 'EP02') && state.flex?.kind === 'double') state.flex = null;
   issueOrders(state);
+  maybeInviteCollector(state, random);
 }
 
 export function tutorialHint(state) {
@@ -453,7 +495,7 @@ export function transition(previous, action, now, random = Math.random) {
       break;
     case 'tool':
       cue = putInTool(state, action);
-      spendEnergy(state);
+      spendEnergy(state, toolEnergyCost(action.toolId));
       if (action.toolId === 'TL002') {
         const at = firstEmpty(state.board);
         state.board[at] = createItem(state, basketRecipe.outputId);
@@ -473,7 +515,7 @@ export function transition(previous, action, now, random = Math.random) {
       const { toolId, operation } = action;
       cue = advanceTool(state, toolId, operation);
       if (operation !== 'COLLECT_TOOL' && operation !== 'UNLOAD_TOOL') {
-        spendEnergy(state);
+        spendEnergy(state, toolEnergyCost(toolId));
         if (state.board.includes(null) && primaryToolOperation(state, toolId) === 'COLLECT_TOOL') {
           advanceTool(state, toolId, 'COLLECT_TOOL');
         }
@@ -502,6 +544,12 @@ export function transition(previous, action, now, random = Math.random) {
       state.storage[action.slot] = null;
       break;
     }
+    case 'discard': {
+      readSlot(state, action.at, action.instanceId);
+      spendEnergy(state);
+      state.board[action.at] = null;
+      break;
+    }
     case 'sell': {
       const item = readSlot(state, action.at, action.instanceId);
       const value = saleValue(item);
@@ -522,7 +570,7 @@ export function transition(previous, action, now, random = Math.random) {
     }
     case 'order':
       if (activeOrders(state).some(order => order.id === action.id && order.kind === 'challenge')) energyReward = policy.energyRewards.challenge;
-      submit(state, action.id);
+      submit(state, action.id, random);
       cue = 'order';
       break;
     case 'unlock': {
